@@ -1,12 +1,13 @@
 # LocalDuoStorage
 
-An open-source Python application providing local storage of DuoSecurity authentication credentials.
+An open-source Python application providing local storage of DuoSecurity credentials.
 
 Supports:
+- KDBX vaults
 - Push authorization
-- Auto-refreshing passcodes
-- Exporting OTP secrets to other programs
-- Secure local storage of Duo authentication credentials and vault password
+- Auto-refreshing codes
+- Exporting OTP to other programs
+- Secure local storage of Duo credentials
 
 <p align="center">
 <img width="400" height="186" alt="Live push notification." src="https://github.com/user-attachments/assets/e6a9cd48-2ad6-4910-a627-c68464010999" /><br/>

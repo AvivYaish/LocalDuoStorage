@@ -1,7 +1,12 @@
+atomicreplace==0.1.0
+click==8.5.0
+construct==2.10.70
 keyring==25.7.0
+lxml==6.1.3
 portalocker==4.3.0
 prompt-toolkit==3.0.53
 pycryptodome==3.23.0
+pykeepass==4.2.0
 pyotp==2.9.0
 questionary==2.1.1
 requests==2.34.2
