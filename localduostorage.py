@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Forked from v2.0.0 of github.com/JesseNaser/DuoBreak
-"""If using KeePassXC / KeeWeb to edit the DB, use unique entries and close the DB before using this script."""
+"""If using KeePassXC / KeeWeb to edit the DB, use unique entries and close before using this script."""
 
 import argparse, base64, getpass, hashlib, json, os, re, sys, time
 from contextlib import closing, contextmanager, suppress
@@ -13,31 +13,39 @@ from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 from urllib.parse import urlencode, urlsplit
-from warnings import catch_warnings, simplefilter
+from warnings import catch_warnings, filterwarnings, simplefilter
 
-import portalocker, pyotp, requests
+import portalocker, pyotp
 from atomicreplace import DirectorySyncError, atomic_open
-from click import launch
 from construct import ConstructError
-from Crypto.Hash import SHA512
-from Crypto.PublicKey import RSA
-from Crypto.Signature import pkcs1_15
 from keyring.errors import PasswordDeleteError
 from lxml.etree import XMLSyntaxError
-from prompt_toolkit import PromptSession, history, input as terminal_input, output
-from prompt_toolkit.input.typeahead import get_typeahead
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.keys import Keys
-from prompt_toolkit.layout import FormattedTextControl, HSplit, Window
-from prompt_toolkit.utils import is_dumb_terminal
 from pykeepass import PyKeePass, create_database
 from pykeepass.entry import Entry
 from pykeepass.exceptions import CredentialsError, HeaderChecksumError, PayloadChecksumError
-from questionary import Choice, select
 
+def import_dashboard():
+  """Import what only the dashboard uses, as it would slow the start of the -p and -k actions."""
+  global requests, launch, SHA512, RSA, pkcs1_15, PromptSession, history, terminal_input, output, get_typeahead
+  global KeyBindings, Keys, FormattedTextControl, HSplit, Window, is_dumb_terminal, Choice, select
+  import requests
+  from click import launch
+  from Crypto.Hash import SHA512
+  from Crypto.PublicKey import RSA
+  from Crypto.Signature import pkcs1_15
+  from prompt_toolkit import PromptSession, history, input as terminal_input, output
+  from prompt_toolkit.input.typeahead import get_typeahead
+  from prompt_toolkit.key_binding import KeyBindings
+  from prompt_toolkit.keys import Keys
+  from prompt_toolkit.layout import FormattedTextControl, HSplit, Window
+  from prompt_toolkit.utils import is_dumb_terminal
+  from questionary import Choice, select
+
+filterwarnings("ignore", message=".*-bit OTP secret")  # sites choose their TOTP secrets, so pyotp's note that one is short helps nobody
 ERRORS = (CredentialsError, getpass.GetPassWarning, AttributeError, LookupError, OSError, OverflowError, TypeError, ValueError)
 DEFAULT_VAULT = Path(__file__).with_name("vault.kdbx")
 TRANSACTIONS = "/push/v2/device/transactions"
+DUO_HOST = r"[0-9a-f]+\.duosecurity\.com"  # after the "m-" of activation links and the "api-" of API hosts
 
 class DuoError(ValueError): pass
 
@@ -58,7 +66,7 @@ def write_vault(path, database, snapshot=None):
 def open_vault(path, password):
   """Lock the vault, then yield its database, its root entries (None for duplicate titles), and a save function."""
   try:
-    with portalocker.Lock(f"{path}.localduo.lock", mode="a+b", timeout=0, opener=partial(os.open, mode=0o600)):
+    with portalocker.Lock(f"{path}.localduo.lock", mode="a+b", timeout=5, opener=partial(os.open, mode=0o600)):
       snapshot, entries = path.read_bytes(), {}
       database = PyKeePass(BytesIO(snapshot), password=password)
       for entry in database.root_group.entries:
@@ -84,25 +92,28 @@ def entry_record(entry):
 def put_duo(entry, record):
   entry.set_custom_property("LocalDuo", json.dumps(record, separators=(",", ":")), protect=True)
 
+def printable(text): return "".join(filter(str.isprintable, str(text)))
+
 def view(name, entry):
   record = entry_record(entry)
   response = (record or {}).get("response")
-  organization = entry.username or (response.get("customer_name") if isinstance(response, dict) else None)
+  organization = printable(entry.username or (response.get("customer_name") if isinstance(response, dict) else None) or "")
   hidden = "hidden" in map(str.lower, entry.tags or [])
   label = name + (f" ({organization})" if organization else "") + " [hidden]" * hidden
   return SimpleNamespace(record=record, organization=organization, hidden=hidden, label=label)
 
-def read_rows(vault):
-  with open_vault(*vault) as (_, entries, _): return {name: view(name, entry) for name, entry in entries.items() if entry is not None}
+def views(entries): return {name: view(name, entry) for name, entry in entries.items() if entry is not None}
 
-def add_entry(vault, name, record, organization, commit=True):
+def add_entry(vault, name, record, organization):
+  """Add a root entry. An empty record adds nothing, and only checks that the entry is acceptable and the vault can be saved."""
   with open_vault(*vault) as (database, entries, save):
     if uri := record.get("totp_uri"): otp_for(record)
     check_title(entries, name)
     # Unlike PyKeePass.add_entry, this accepts titles containing double quotes.
     database.root_group.append(entry := Entry(title=name, username=organization, otp=uri, kp=database))
-    if not uri: put_duo(entry, record)
-    if commit: save()
+    if not record: entry.delete()
+    elif not uri: put_duo(entry, record)
+    save()
 
 def vault_credential(path, action, *value):
   try:
@@ -139,27 +150,26 @@ def totp_code(otp):
   step = int(time.time()) // otp.interval
   return otp.generate_otp(step), (step + 1) * otp.interval
 
-def issue_code(entries, name, save):
-  entry = named_entry(entries, name)
+def issue_code(entry):
+  """Return the entry's passcode, and whether it advanced a HOTP counter that must be saved before the code is shown."""
   try:
     otp = otp_for(record := entry_record(entry) or {})
-    if isinstance(otp, pyotp.TOTP): return totp_code(otp)[0]
+    if isinstance(otp, pyotp.TOTP): return totp_code(otp)[0], False
     code = otp.at(0)
   except ERRORS: raise ValueError("Passcodes are unavailable for that entry.") from None
   put_duo(entry, dict(record, hotp_counter=otp.initial_count))
-  save()
-  return code
+  return code, True
 
 # Duo
 
 def activation_target(url):
-  match = re.fullmatch(r"(?i:https://m-([0-9a-f]+)\.duosecurity\.com)/activate/([A-Za-z0-9_-]+)", url, re.ASCII)
+  match = re.fullmatch(rf"(?i:https://m-({DUO_HOST}))/activate/([A-Za-z0-9_-]+)", url, re.ASCII)
   require(match, "Invalid Duo activation URL.")
-  return match[2], f"api-{match[1].lower()}.duosecurity.com"
+  return match[2], f"api-{match[1].lower()}"
 
-def duo_json(method, url, *, verified=False, **options):
+def duo_json(method, url, *, verified=False, http=None, **options):
   try:
-    response = requests.request(method, url, timeout=(5, 30), allow_redirects=False, **options)
+    response = (http or requests).request(method, url, timeout=(5, 30), allow_redirects=False, **options)
     status = response.status_code
     failure = "Duo redirected the request." if status < 400 else f"Duo returned HTTP {status}."
     require(status < 300 or verified and status == 400, failure, DuoError)
@@ -190,13 +200,13 @@ def push_keys(rows):
     try:
       host, akey, pkey = key["host"], key["response"]["akey"], key["response"]["pkey"]
       private = RSA.import_key(key["privkey"])
-      require(re.fullmatch(r"api-[0-9a-f]+\.duosecurity\.com", host, re.I | re.ASCII) and private.has_private()
+      require(re.fullmatch(f"api-{DUO_HOST}", host, re.I | re.ASCII) and private.has_private()
               and all(re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token) for token in (akey, pkey)), "")
       result[name] = host, akey, pkey, private
     except ERRORS: print(f"[{name}] Invalid Duo Mobile Push data.")
   return result
 
-def signed_push(key, ident=None, verification=None):
+def signed_push(key, ident=None, verification=None, http=None):
   host, akey, pkey, private = key
   method, path = ("GET", TRANSACTIONS) if ident is None else ("POST", f"{TRANSACTIONS}/{ident}")
   date = format_datetime(datetime.now(timezone.utc))
@@ -207,11 +217,11 @@ def signed_push(key, ident=None, verification=None):
   data = dict(sorted(data.items()))
   canonical = "\n".join((date, method, host.lower(), path, urlencode(data))).encode("ascii")
   signature = base64.b64encode(pkcs1_15.new(private).sign(SHA512.new(canonical))).decode("ascii")
-  return duo_json(method, f"https://{host}{path}", verified=verification is not None, auth=(pkey, signature),
+  return duo_json(method, f"https://{host}{path}", verified=verification is not None, http=http, auth=(pkey, signature),
                   headers=headers, **{"params" if ident is None else "data": data})
 
-def pending_pushes(key):
-  reply = signed_push(key)
+def pending_pushes(key, http=None):
+  reply = signed_push(key, http=http)
   response = reply.get("response")
   transactions = response.get("transactions") if isinstance(response, dict) else False
   require(reply.get("stat") == "OK" and (transactions is None or isinstance(transactions, list)),
@@ -231,11 +241,12 @@ class PushListener:
   def __exit__(self, *_): self.stop.set()
 
   def _poll(self, name, key):
-    while not self.stop.is_set():
-      try: update = pending_pushes(key)
-      except Exception as error: update = str(error) if isinstance(error, DuoError) else "Invalid Duo push data."
-      self.latest[name] = self.updates[name] = update
-      self.stop.wait(5)
+    with requests.Session() as http:  # each poller keeps its connection open instead of reconnecting every 5 seconds
+      while not self.stop.is_set():
+        try: update = pending_pushes(key, http)
+        except Exception as error: update = str(error) if isinstance(error, DuoError) else "Invalid Duo push data."
+        self.latest[name] = self.updates[name] = update
+        self.stop.wait(5)
 
   def get(self):
     for name in self.keys:
@@ -265,7 +276,7 @@ class PushListener:
         continue
       label = f"[{name}] {'Verified Duo Push' if digits else 'Duo Mobile Push'}"
       summary = transaction.get("summary") or transaction.get("type") or "Sign-in"
-      self.status = f"{label}: {''.join(filter(str.isprintable, str(summary)))}".strip()
+      self.status = f"{label}: {printable(summary)}".strip()
       prompt, stop, valid, hint = (
         f"Enter the {digits}-digit verification code (blank to stop): ", "", rf"[0-9]{{{digits}}}", f"Enter exactly {digits} ASCII digits."
       ) if digits else ("[Enter/y] Approve, [s] skip, [q] stop: ", "q", "y?", "Press Enter to approve, or enter y, s, or q.")
@@ -335,7 +346,7 @@ def new_password(session):
     else: print("Passwords do not match.")
 
 def unlock(session, path):
-  """Choose or create a vault. Return its path and password, or None if the user backs out."""
+  """Choose or create a vault. Return its path, password and rows, or None if the user backs out."""
   if path is None:
     default, new = DEFAULT_VAULT, object()
     vaults = sorted(path for path in default.parent.glob("*.kdbx") if path.is_file())
@@ -352,31 +363,35 @@ def unlock(session, path):
   if not path.exists():
     if not confirm(session, f"Create {path.name}?") or not (value := new_password(session)): return None
     write_vault(path, create_database(BytesIO(), password=value))
-    return path, value
+    return path, value, {}
   cached = vault_credential(path, "get_password")
   while (value := cached if cached is not None else ask(session, "Vault password: ", secret=True)) is not None:
     try:
-      with open_vault(path, value): return path, value
+      with open_vault(path, value) as (_, entries, _): return path, value, views(entries)
     except CredentialsError:
       print("The cached password was rejected." if cached is not None else "Incorrect vault password.")
       cached = None
 
-def dashboard(vault, session):
+def dashboard(vault, session, rows):
   """Show passcodes and handle pushes. Return True to open the keys menu."""
-  rows = read_rows(vault)
-  listener = PushListener(push_keys(rows))
-
-  def passcodes(rows, issue=False):
-    codes = {}
+  def passcodes(rows, entries=None):
+    """Return each visible entry's passcode. Given the open vault's entries, also issue HOTP codes and return whether to save."""
+    codes, issued = {}, False
     for name, row in rows.items():
       if row.hidden or row.record is None: continue
       try:
         codes[name] = otp = otp_for(row.record)
         if isinstance(otp, pyotp.TOTP): continue
         codes[name] = "Refresh to generate a HOTP code."
-        if issue:
-          with open_vault(*vault) as (_, entries, save): codes[name] = f"{issue_code(entries, name, save)} (HOTP)"
-      except ERRORS: codes[name] = "Passcode unavailable or could not be saved."
+        if entries: codes[name], issued = f"{issue_code(entries[name])[0]} (HOTP)", True
+      except ERRORS: codes[name] = "Passcode unavailable."
+    return codes, issued
+
+  def refresh():
+    """Read the vault once, and save every advanced HOTP counter together before any code is shown."""
+    with open_vault(*vault) as (_, entries, save):
+      codes, issued = passcodes(views(entries), entries)
+      if issued: save()
     return codes
 
   def passcode(value):
@@ -395,7 +410,7 @@ def dashboard(vault, session):
   def poll(app):
     if not app.is_done and (update := listener.get()): app.exit(result=update)
 
-  codes = passcodes(rows)
+  codes, listener = passcodes(rows)[0], PushListener(push_keys(rows))
   app = chooser(session, "Passcode screen", [("Refresh passcodes", "refresh"), ("Keys", "keys")], "Exit")
   app.layout.container = HSplit([Window(FormattedTextControl(render), dont_extend_height=True), app.layout.container])
   app.before_render += poll
@@ -403,7 +418,7 @@ def dashboard(vault, session):
     while event := app.run():
       if event == "keys": return True
       if event == "refresh":
-        try: codes, listener.status = passcodes(read_rows(vault), issue=True), ""
+        try: codes, listener.status = refresh(), ""
         except ERRORS as error: listener.status = f"Could not refresh. {error}"
       elif not listener.handle(*event, lambda prompt: ask(session, lambda: render(prompt), consent=True)): break
 
@@ -416,7 +431,7 @@ def add_key(vault, session, rows):
   if (organization := ask(session, "Organization (optional): ")) is None: return
   if target is None: return add_entry(vault, name, {"totp_uri": uri}, organization)
   # Activation links work once, so catch anything that would block the save before using one.
-  add_entry(vault, name, {}, organization, commit=False)
+  add_entry(vault, name, {}, organization)
   if record := retry(session, "Duo enrollment failed.", activate, *target):
     retry(session, "Duo enrollment succeeded. The local save failed.", add_entry, vault, name, record, organization)
 
@@ -435,24 +450,32 @@ def edit_in_keepassxc(vault, session):
   ask(session, "Save and close the vault in KeePassXC, then press Enter: ")
 
 def keys_menu(vault, session):
+  """Show the keys menu until the user goes back. Return the rows it last read."""
   while True:
-    rows = read_rows(vault)
+    with open_vault(*vault) as (_, entries, _): rows = views(entries)
     choices = [("Add key", partial(add_key, rows=rows)), ("Edit in KeePassXC", edit_in_keepassxc),
                *((row.label, partial(edit_key, name=name, row=row)) for name, row in rows.items())]
-    if not (action := choose(session, "Keys", choices, "Passcode screen")): return
+    if not (action := choose(session, "Keys", choices, "Passcode screen")): return rows
     try: action(vault, session)
     except ERRORS as error: print(error)
 
-def run_dashboard(path):
-  require(sys.stdin.isatty() and sys.stdout.isatty() and (sys.platform == "win32" or not is_dumb_terminal()),
-          "The dashboard needs an interactive terminal.")
+@contextmanager
+def terminal_prompt():
+  """Yield a prompt session in which Escape cancels."""
   bindings = KeyBindings()
   bindings.add(Keys.Escape, eager=True)(lambda event: event.app.exit(exception=EOFError))
-  with suppress(EOFError, KeyboardInterrupt), closing(terminal_input.create_input()) as source:
-    session = PromptSession(input=source, output=output.create_output(), history=history.DummyHistory(),
-                            key_bindings=bindings, erase_when_done=True, refresh_interval=.25)
-    if vault := unlock(session, path):
-      while dashboard(vault, session): keys_menu(vault, session)
+  with closing(terminal_input.create_input()) as source:
+    yield PromptSession(input=source, output=output.create_output(), history=history.DummyHistory(),
+                        key_bindings=bindings, erase_when_done=True, refresh_interval=.25)
+
+def run_dashboard(path):
+  import_dashboard()
+  require(sys.stdin.isatty() and sys.stdout.isatty() and (sys.platform == "win32" or not is_dumb_terminal()),
+          "The dashboard needs an interactive terminal.")
+  with suppress(EOFError, KeyboardInterrupt), terminal_prompt() as session:
+    if unlocked := unlock(session, path):
+      *vault, rows = unlocked
+      while dashboard(vault, session, rows): rows = keys_menu(vault, session)
 
 # Command line
 
@@ -475,21 +498,29 @@ def unlocked_command(args, path, password):
       vault_credential(path, "set_password", password)
       require(vault_credential(path, "get_password") == password, "Saved unlock was not verified.", OSError)
       return "Vault unlock remembered."
-    if args.k is not None: return issue_code(entries, args.k, save)
-    require(password := named_entry(entries, args.p).password, "No password saved for that entry.")
-    return password
+    lines = []
+    if args.p is not None:
+      require(saved := named_entry(entries, args.p).password, "No password saved for that entry.")
+      lines.append(saved)
+    if args.k is not None:
+      code, changed = issue_code(named_entry(entries, args.k))
+      if changed: save()
+      lines.append(code)
+    return "\n".join(lines)
 
 def main(argv=None):
   parser = argparse.ArgumentParser(description="Use a KDBX vault with Duo and standard TOTP. Without an action, open the live dashboard.")
   parser.add_argument("--vault", type=Path, help="KDBX vault path")
+  parser.add_argument("-p", metavar="NAME", help="print the entry's saved password")
+  parser.add_argument("-k", metavar="NAME", help="print the entry's OTP, on the line after the password if both are requested")
   group = parser.add_mutually_exclusive_group()
-  group.add_argument("-k", metavar="NAME", help="print the entry's OTP")
-  group.add_argument("-p", metavar="NAME", help="print the entry's saved password")
   group.add_argument("--remember", action="store_true", help="save unlock in Windows Credential Manager")
   group.add_argument("--forget", action="store_true", help="remove the saved unlock")
   args = parser.parse_args(argv)
+  printing, managing = args.k is not None or args.p is not None, args.remember or args.forget
+  if printing and managing: parser.error("-p and -k cannot be combined with --remember or --forget")
   try:
-    if args.k is args.p is None and not (args.remember or args.forget): run_dashboard(args.vault)
+    if not (printing or managing): run_dashboard(args.vault)
     else: print(vault_command(args))
     return 0
   except (EOFError, KeyboardInterrupt): return 1
